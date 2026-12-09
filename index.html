@@ -192,6 +192,9 @@
 
   .vendor-bar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:0 0 8px;}
   .vendor-bar .section-label{min-width:60px;}
+  .template-bar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:4px 0 14px;font-size:14px;color:var(--ink-soft);}
+  .template-save-btn{font:inherit;font-size:14px;border:1px solid var(--line-strong);background:var(--paper);color:var(--ink);border-radius:999px;padding:4px 12px;cursor:pointer;}
+  .template-save-btn:hover{border-color:var(--ink-soft);}
   .vendor-btn{font-size:14px;font-weight:500;border:1px solid var(--line-strong);background:var(--paper);color:var(--ink-soft);border-radius:4px;padding:4px 9px;cursor:pointer;}
   .vendor-btn:hover{color:var(--ink);}
   .vendor-btn.active{background:var(--ink-solid);color:var(--on-solid);border-color:var(--ink-solid);}
@@ -1096,6 +1099,10 @@ let settings = { rosterSize:49, includeTeacher:true };
 // 存在 settings/weekVendors 的 vendors 欄位。舊版只存一個字串（午晚餐共用），讀取時當作兩餐都是那家。
 const WEEK_VENDORS = ['天仁','士福','寬大','久翔','統鮮'];
 let weekVendors = {};
+// 每週模板：存在 settings/weekTemplate，days.{星期幾 1-5}.{lunch|dinner}.{座號} = {status:'meat'|'veg', name}。
+// 新增整週／單日時照模板貼上（不再一路複製上週，避免某週的臨時變動一直延續下去）；
+// 「以後不定」照上週同星期保留，固定不定餐的座號留白（讀取時自動補上退餐）。
+let weekTemplate = null;
 let studentsRoster = {}; // studentId -> {name}
 let staffList = {};      // email -> {name}
 let eventCoordinators = {}; // seatNo -> {expiresAt,grantedBy,grantedAt}
@@ -1392,7 +1399,7 @@ const STAFF_TUTORIAL_STEPS = [
       </div>
       <div class="number-grid" style="margin-top:2px;"><span class="number-cell unset">48</span><span class="number-cell cancel">49</span></div>
     </div>` },
-  { title:'建立日期紀錄', desc:'選好日期後可以新增單日，或直接建立一整週（一～五），會自動延續上週的名單，不用每週重新設定一次。',
+  { title:'建立日期紀錄', desc:'選好日期後可以新增單日，或直接建立一整週（一～五），會照「每週模板」貼上葷素，上週標「以後不定」的人會保留。',
     stageHtml:`<div class="add-bar" style="margin:0;max-width:340px;">
       <label>選擇日期</label><input type="date" value="2026-08-10">
       <button class="btn btn-ghost">＋新增單日</button>
@@ -1473,7 +1480,7 @@ function teardownState(){
   teardownListeners();
   entries={}; events={}; eventMenu={}; eventOrders={};
   eventRecommendations={};
-  weekVendors={}; studentsRoster={}; staffList={}; eventCoordinators={}; recurringSkips={}; draftChoice={}; staffDraft={}; eventOrderDraft={};
+  weekVendors={}; weekTemplate=null; studentsRoster={}; staffList={}; eventCoordinators={}; recurringSkips={}; draftChoice={}; staffDraft={}; eventOrderDraft={};
   role=''; staffName=''; studentId=''; myEmail='';
   collapsedDates=new Set();
   defaultedCollapseDates=new Set();
@@ -1583,6 +1590,12 @@ function subscribeAll(){
     weekVendors = snap.exists() ? (snap.data().vendors||{}) : {};
     render();
   }, subErr('weekVendors')));
+  if(role==='staff'){
+    unsubs.push(onSnapshot(doc(db,'settings','weekTemplate'), snap=>{
+      weekTemplate = snap.exists() ? snap.data() : null;
+      render();
+    }, subErr('weekTemplate')));
+  }
 
   fetchStudentsRoster();
   fetchStaffList();
@@ -1639,7 +1652,7 @@ async function addDate(dateStr, opts){
     const data = { date:dateStr, lunch:{choices:{}}, dinner:{choices:{}}, lastEditBy:identity(), lastEditAt:new Date().toISOString() };
     await setDoc(doc(db,'entries',dateStr), data, {merge:true});
     entries[dateStr] = data; // 本機先樂觀更新，避免 copyChoiceFromPrevWeek 讀不到剛建立的日期
-    if(opts.copyFromPrevWeek){ await copyChoiceFromPrevWeek(dateStr); }
+    if(opts.copyFromPrevWeek){ await fillNewDate(dateStr); }
   }
   collapsedDates.delete(dateStr);
   if(!opts.silent){
@@ -1670,18 +1683,24 @@ async function copyMealBetweenDates(fromKey, toDateStr, meal){
   // ・退餐：不直接複製退餐，改成複製「退餐前」記錄的葷／素選擇（prevStatus）；
   //   如果找不到退餐前的紀錄（例如從一開始就是退餐，沒訂過），這一格留白，
   //   交給本人或伙委重新決定，不會一直延續退餐狀態。
-  // ・以後這天都不定（recur）：不複製，這一格留白，需要重新決定，
-  //   不會自動變成任何一種狀態——這正是這個選項存在的目的。
+  // ・以後這天都不定（recur）：來源和目標是同一個星期幾（例如套用上週同星期）
+  //   就保留「以後不定」；不同星期幾（例如跟前一天一樣）則留白。
+  // ・設了固定不定餐的座號：目標那天剛好是他的固定不定餐，就不寫入，讓讀取時
+  //   自動補上的退餐繼續生效。
   const src = choiceMap(fromKey, meal);
+  const sameWeekday = parseDate(fromKey).getDay()===parseDate(toDateStr).getDay();
+  const toWd = parseDate(toDateStr).getDay();
   const fieldUpdates = {};
   Object.keys(src).forEach(id=>{
     const o = src[id];
+    if(o._virtual) return;
+    if(hasRecurringSkipWeekday(id, meal, toWd)) return;
     let nextStatus = o.status;
     if(o.status==='cancel'){
       if(o.prevStatus==='meat' || o.prevStatus==='veg') nextStatus = o.prevStatus;
       else return; // 找不到退餐前的紀錄，留白
     } else if(o.status==='recur'){
-      return; // 以後這天都不定：留白，不延續
+      if(!sameWeekday) return; // 不同星期幾：留白
     } else if(o.status==='extra'){
       return; // 加訂是臨時多訂的，不延續到新的一天／一週
     }
@@ -1690,6 +1709,86 @@ async function copyMealBetweenDates(fromKey, toDateStr, meal){
   fieldUpdates.lastEditBy=identity();
   fieldUpdates.lastEditAt=new Date().toISOString();
   if(Object.keys(fieldUpdates).length>2) await updateDoc(doc(db,'entries',toDateStr), fieldUpdates);
+}
+function templateMeal(wd, meal){
+  const days = (weekTemplate && weekTemplate.days) || {};
+  return (days[wd] && days[wd][meal]) || null;
+}
+function hasTemplateFor(dateStr){
+  const wd = parseDate(dateStr).getDay();
+  return !!(templateMeal(wd,'lunch') || templateMeal(wd,'dinner'));
+}
+// 照模板把這一天這一餐「還沒有紀錄」的座號補上；已經有紀錄的（例如同學自己退餐了）不動。
+// 上週同星期是「以後不定」的座號保留「以後不定」；固定不定餐的座號留白。
+async function fillMealFromTemplate(dateStr, meal){
+  const wd = parseDate(dateStr).getDay();
+  const tpl = templateMeal(wd, meal) || {};
+  const prevKey = toKey((()=>{const d=parseDate(dateStr); d.setDate(d.getDate()-7); return d;})());
+  const prev = choiceMap(prevKey, meal);
+  const cur = (entries[dateStr] && entries[dateStr][meal] && entries[dateStr][meal].choices) || {};
+  const fieldUpdates = {};
+  let count = 0;
+  const put = (id, status, name)=>{
+    if(cur[id] || hasRecurringSkipWeekday(id, meal, wd)) return;
+    fieldUpdates[meal+'.choices.'+id] = {seatNo:id, studentId:id, name:name||id, status, prevStatus:null, note:'', updatedBy:identity(), updatedAt:serverTimestamp()};
+    count++;
+  };
+  Object.keys(tpl).forEach(id=>{
+    const t = tpl[id];
+    if(prev[id] && prev[id].status==='recur' && !prev[id]._virtual) return; // 下面以「以後不定」為準
+    if(t && (t.status==='meat' || t.status==='veg')) put(id, t.status, t.name);
+  });
+  Object.keys(prev).forEach(id=>{
+    const o = prev[id];
+    if(o.status==='recur' && !o._virtual) put(id, 'recur', o.name);
+  });
+  if(!count) return 0;
+  fieldUpdates.lastEditBy=identity();
+  fieldUpdates.lastEditAt=new Date().toISOString();
+  await updateDoc(doc(db,'entries',dateStr), fieldUpdates);
+  return count;
+}
+async function fillNewDate(dateStr){
+  if(hasTemplateFor(dateStr)){
+    await fillMealFromTemplate(dateStr,'lunch');
+    await fillMealFromTemplate(dateStr,'dinner');
+  } else {
+    await copyChoiceFromPrevWeek(dateStr);
+  }
+}
+async function applyTemplateMealTo(dateStr, meal){
+  const label = meal==='lunch'?'午餐':'晚餐';
+  if(!templateMeal(parseDate(dateStr).getDay(), meal)){ showToast('模板裡沒有這個星期的'+label); return; }
+  const n = await fillMealFromTemplate(dateStr, meal);
+  showToast(n ? '已照模板補上 '+n+' 位的'+label : '這餐每個人都已經有紀錄，沒有需要補的');
+}
+// 把目前這一週存成模板：葷／素照存；退餐改存退餐前的葷／素（找不到就不存）；
+// 加訂、以後不定不存（以後不定另外照上週保留）。這週沒有的星期幾，沿用舊模板。
+async function saveWeekAsTemplate(wk){
+  const ds = Object.keys(entries).filter(d=>weekKey(d)===wk);
+  if(ds.some(d=>Object.values(staffDraft).some(x=>x.date===d))){ showToast('這週還有異動沒送出，請先送出再存成模板'); return; }
+  const ok = await showConfirm('用 '+weekLabel(wk)+' 這週的葷素設定取代目前的模板？之後新增整週都會照這份貼上。');
+  if(!ok) return;
+  const days = Object.assign({}, (weekTemplate && weekTemplate.days) || {});
+  ds.forEach(d=>{
+    const wd = parseDate(d).getDay();
+    if(wd===0 || wd===6) return;
+    const day = {};
+    ['lunch','dinner'].forEach(meal=>{
+      const src = (entries[d] && entries[d][meal] && entries[d][meal].choices) || {};
+      const out = {};
+      Object.keys(src).forEach(id=>{
+        const o = src[id];
+        let st = o.status;
+        if(st==='cancel') st = (o.prevStatus==='meat'||o.prevStatus==='veg') ? o.prevStatus : null;
+        if(st==='meat' || st==='veg') out[id] = {status:st, name:o.name||id};
+      });
+      day[meal] = out;
+    });
+    days[wd] = day;
+  });
+  await setDoc(doc(db,'settings','weekTemplate'), {days, sourceWeek:wk, updatedBy:identity(), updatedAt:serverTimestamp()});
+  showToast('已把這週存成模板');
 }
 async function applyPrevDayTo(dateStr, meal){
   // 伙委專用（分午餐/晚餐各自獨立）：找「這個日期之前、最近一次有這個餐別紀錄」的那一天
@@ -1715,7 +1814,7 @@ async function addWeek(anchorDateStr){
   selectedWeekKey = wk;
   render();
   setTimeout(()=>{ const el=document.querySelector('.week-group[data-week="'+wk+'"]'); if(el) el.scrollIntoView({behavior:'smooth',block:'start'}); },60);
-  showToast(createdNew?'已建立整週，並自動延續上週的退餐名單':'這週的紀錄已經存在囉');
+  showToast(createdNew?(weekTemplate?'已照模板建立整週，以後不定的保留':'已建立整週，並延續上週的名單'):'這週的紀錄已經存在囉');
 }
 async function deleteDate(dateStr){
   const ok=await showConfirm(dateStr+' 的紀錄要刪除嗎？此動作無法復原。');
@@ -2322,7 +2421,7 @@ function renderMealTab(){
       <label for="date-input">選擇日期</label>
       <input type="date" id="date-input" value="${todayStr()}">
       <button class="btn btn-ghost" id="add-date-btn">新增單日</button>
-      <button class="btn btn-primary" id="add-week-btn">新增整週（一～五，延續上週）</button>
+      <button class="btn btn-primary" id="add-week-btn">新增整週（一～五，${weekTemplate?'照模板':'延續上週'}）</button>
     </div></details>`;
     // 伙委畫面一次只顯示一餐，按鈕可以放大、比較不會誤觸；這裡切換要看
     // 的是哪一餐，預設依登入時的餐別標籤決定，之後隨時可以自行切換。
@@ -2386,7 +2485,15 @@ function renderMealTab(){
 
   const vendorHtml = role==='staff' ? ['lunch','dinner'].map(m=>`
   <div class="vendor-bar"><span class="section-label" style="margin:0;">${MEAL_LABEL[m]}店家</span>${WEEK_VENDORS.map(v=>`<button type="button" class="vendor-btn ${weekVendorOf(wk,m)===v?'active':''}" data-action="set-week-vendor" data-week="${wk}" data-meal="${m}" data-vendor="${v}">${v}</button>`).join('')}</div>`).join('') : '';
-  let html = addBarHtml + noteHtml + `<div class="week-title-bar">${pickerHtml}${weekCollapseBtn}</div>` + vendorHtml;
+  let templateHtml = '';
+  if(role==='staff'){
+    const tw = weekTemplate && weekTemplate.sourceWeek;
+    const info = weekTemplate
+      ? (tw===wk ? '模板就是這週的設定' : '模板：照 '+(tw?formatMD(parseDate(tw))+' 那週':'先前')+'的設定')
+      : '還沒有模板，新增整週會延續上週';
+    templateHtml = `<div class="template-bar"><span class="template-info">${info}</span><button type="button" class="template-save-btn" data-action="save-week-template" data-week="${wk}">${weekTemplate?'用這週更新模板':'把這週存成模板'}</button></div>`;
+  }
+  let html = addBarHtml + noteHtml + `<div class="week-title-bar">${pickerHtml}${weekCollapseBtn}</div>` + vendorHtml + templateHtml;
   html += '<div class="week-group" data-week="'+wk+'">';
   ds.forEach(d=>{ html += role==='staff' ? renderStaffDateCard(d) : renderStudentDateCard(d); });
   html += '</div>';
@@ -2481,13 +2588,13 @@ function renderStaffMealCard(date, meal, label, m, choiceList, big){
     </div></details>`;
   return `
   <div class="meal-card ${meal}${big?' lg':''}">
-    <div class="meal-title"><span class="dot"></span>${label}<button type="button" class="copy-last-btn meal-copy-btn" data-action="copy-prev-day-meal" data-date="${date}" data-meal="${meal}">跟前一天一樣</button><button type="button" class="copy-last-btn meal-copy-btn" data-action="copy-last-week-meal" data-date="${date}" data-meal="${meal}">套用上週同星期</button></div>
+    <div class="meal-title"><span class="dot"></span>${label}<button type="button" class="copy-last-btn meal-copy-btn" data-action="copy-prev-day-meal" data-date="${date}" data-meal="${meal}">跟前一天一樣</button><button type="button" class="copy-last-btn meal-copy-btn" data-action="copy-last-week-meal" data-date="${date}" data-meal="${meal}">套用上週同星期</button>${templateMeal(parseDate(date).getDay(), meal)?`<button type="button" class="copy-last-btn meal-copy-btn" data-action="apply-template-meal" data-date="${date}" data-meal="${meal}">照模板補空白</button>`:''}</div>
     ${statLineHtml}
     <div class="section-label">${staffBrush==='cycle'?'點座號切換：未選 → 葷 → 素 → 退 → 不定 → 加訂':'點座號直接設成「'+(staffBrush==='clear'?'未選':STATUS_LABEL[staffBrush])+'」'}</div>
     ${brushHtml}
     <div class="number-grid">${grid}</div>
     ${unsetSeats.length?`<div class="pending-note" style="margin:0 0 8px;">尚未選擇（${unsetSeats.length}）：${unsetSeats.map(escapeHtml).join('、')}</div>`:''}
-    ${recurSeats.length?`<div class="other-label">以後不定（下次建立新的一週時會留白，需重新決定）：${recurSeats.map(escapeHtml).join('、')}</div>`:''}
+    ${recurSeats.length?`<div class="other-label">以後不定（新增下週時會保留）：${recurSeats.map(escapeHtml).join('、')}</div>`:''}
     ${others.length?`<div class="other-label">其他（非座號名單，點擊姓名可切換狀態）</div><div class="chips">${others.map(c=>`<span class="name-chip" data-action="cycle-status" data-date="${date}" data-meal="${meal}" data-label="${c.id}">${escapeHtml(c.name||c.id)}・${STATUS_LABEL[c.status]||'未選'}<button data-action="remove-choice" data-date="${date}" data-meal="${meal}" data-id="${c.id}">×</button></span>`).join('')}</div>`:''}
     <div class="add-name-row"><input type="text" placeholder="不在座號表？輸入姓名後 Enter" data-action="name-input" data-date="${date}" data-meal="${meal}"><button data-action="add-name" data-date="${date}" data-meal="${meal}">新增</button></div>
     ${notesList.length?`<div class="other-label">備註</div><div class="chips">${notesList.map(c=>`<span class="name-chip">${escapeHtml(c.name||c.id)}：${escapeHtml(c.note)}<button data-action="clear-note" data-date="${date}" data-meal="${meal}" data-id="${c.id}">×</button></span>`).join('')}</div>`:''}
@@ -2927,6 +3034,7 @@ document.getElementById('content').addEventListener('click', async (ev)=>{
   else if(action==='delete-week'){ ev.stopPropagation(); await deleteWeek(el.dataset.week); }
   else if(action==='copy-prev-day-meal'){ ev.stopPropagation(); await applyPrevDayTo(date, meal); }
   else if(action==='copy-last-week-meal'){ ev.stopPropagation(); await applyLastWeekMealTo(date, meal); }
+  else if(action==='apply-template-meal'){ ev.stopPropagation(); if(role!=='staff') return; await applyTemplateMealTo(date, meal); }
   else if(action==='add-name'){
     const input=document.querySelector(`input[data-action="name-input"][data-date="${date}"][data-meal="${meal}"]`);
     const name=input.value.trim(); if(!name) return;
@@ -3003,6 +3111,10 @@ document.getElementById('content').addEventListener('click', async (ev)=>{
     if(!label || !rosterLabels().includes(label)){ showToast('找不到這個座號'); return; }
     await addRosterOrder(eventId, label);
     input.value='';
+  }
+  else if(action==='save-week-template'){
+    if(role!=='staff') return;
+    await saveWeekAsTemplate(el.dataset.week);
   }
   else if(action==='set-week-vendor'){
     if(role!=='staff') return;

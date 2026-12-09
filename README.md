@@ -15,6 +15,7 @@ Firestore + Authentication** 的版本，可以直接放上 GitHub Pages。
 ```
 settings/config              全班共用設定（座號數、是否含「師」）
 settings/weekVendors        伙委訂餐頁「本週訂了哪家」：vendors.{週一日期}.{lunch|dinner} = 天仁／士福／寬大／久翔／統鮮
+settings/weekTemplate       每週模板：days.{星期幾 1-5}.{lunch|dinner}.{座號} = {status: meat|veg, name}
 students/{seatNo}            全班座號名冊（伙委在設定頁存檔時自動同步）
 staff/{email}                伙委名單，文件 id = 該伙委的登入 email
 eventCoordinators/{seatNo}   外食訂購人名單，效期 14 天，過期自動失效
@@ -186,6 +187,19 @@ collection 建立 `onSnapshot` 常駐監聽，只要任何一個人寫入一筆�
 
 伙委在一般訂餐畫面（不是外食）週次列下方，午餐與晚餐各有一排按鈕，可分別為該週選擇
 「天仁／士福／寬大／久翔／統鮮」其中一家，再點一次同一家可取消。存在 `settings/weekVendors`，不需要額外規則。
+
+### 每週模板
+
+伙委訂餐頁的店家按鈕下方有「把這週存成模板」。存下來的是那一週每天午餐、晚餐每個人的葷／素
+（退餐的人存退餐前的葷素；加訂、以後不定不存）。之後「新增整週」就照模板貼上，不再一路複製上週，
+某週的臨時變動不會一直延續下去：
+
+- 上週同星期標「以後不定」的人，新的一週保留「以後不定」。
+- 設了固定不定餐的座號，那天留白，讀取時照舊自動顯示退餐。
+- 每餐卡片上的「照模板補空白」只補還沒有紀錄的人，已經自己選過或退餐的不會被蓋掉。
+- 還沒存模板之前，「新增整週」維持原本的延續上週。
+
+模板存在 `settings/weekTemplate`，沿用 settings 的規則（伙委可寫），不需要重新部署規則。
 
 ## 角色權限（Firestore Rules 強制）
 
